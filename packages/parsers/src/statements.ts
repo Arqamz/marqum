@@ -25,14 +25,37 @@ const dateOnly = (s: string | null | undefined) => (s ? s.slice(0, 10) : null);
 // Entry points
 
 export async function readCsvStatement(text: string): Promise<ParsedStatement> {
-  if (/nayapay/i.test(text)) return nayapayCsv(text);
+  // NayaPay's CSV opens with key/value rows ("NayaPay ID,…"); a transaction row mentioning NayaPay never counts.
+  const keys = parseCsv(text)
+    .slice(0, 20)
+    .map((r) => r[0]?.trim() ?? "");
+  if (keys.some((k) => /^NayaPay (?:ID|IBAN|Account Number)$/i.test(k))) return nayapayCsv(text);
   throw new StatementError("Unrecognised CSV — only NayaPay CSV statements are supported so far.");
 }
 
+/**
+ * Which bank printed a PDF, judged only from the page-1 header (everything above and including the
+ * transactions table header). Transaction rows are never consulted: a SadaPay row like "To ARQAM (NayaPay)"
+ * must not make a SadaPay statement look like NayaPay's. Both or neither matching is an error, never a guess.
+ */
+export function detectPdfBank(lines: Line[]): AccountId | null {
+  const first = lines.filter((l) => l.page === (lines[0]?.page ?? 1));
+  const headerAt = first.findIndex((l) => NAYA_TABLE.test(l.text) || SADA_TABLE.test(l.text));
+  const head = (headerAt >= 0 ? first.slice(0, headerAt + 1) : first.slice(0, 30)).map((l) => l.text);
+  const hit = (sigs: RegExp[]) => head.some((t) => sigs.some((re) => re.test(t)));
+  const naya = hit(NAYA_SIGNS);
+  const sada = hit(SADA_SIGNS);
+  return naya === sada ? null : naya ? "nayapay" : "sadapay";
+}
+const NAYA_TABLE = /^TIME\s+TYPE\s+DESCRIPTION\s+AMOUNT\s+BALANCE\b/i;
+const SADA_TABLE = /^Date\s+Description\s+(?:Debit\/Credit|Amount)\b/i;
+const NAYA_SIGNS = [NAYA_TABLE, /@nayapay\b/i, /\bPK\d{2}\s*NAYA/i, /Opening Balance\s+Total Spent/i];
+const SADA_SIGNS = [SADA_TABLE, /^Account transactions from\b/i, /\bIBAN:?\s*PK\d{2}\s*SADA\b/i];
+
 export async function readPdfStatement(lines: Line[]): Promise<ParsedStatement> {
-  const all = lines.map((l) => l.text).join("\n");
-  if (/nayapay/i.test(all)) return nayapayPdf(lines);
-  if (/\bSADA\b|sadapay|Account transactions from/i.test(all)) return sadapayPdf(lines);
+  const bank = detectPdfBank(lines);
+  if (bank === "nayapay") return nayapayPdf(lines);
+  if (bank === "sadapay") return sadapayPdf(lines);
   throw new StatementError("Unrecognised PDF — expected a NayaPay or SadaPay account statement.");
 }
 

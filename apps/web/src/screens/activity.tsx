@@ -17,6 +17,7 @@ import {
   monthLabel,
   monthLedger,
   monthOf,
+  monthsToClose,
 } from "@marqum/core";
 import type { Recurring, Transaction } from "@marqum/schema";
 import { useNavigate } from "@tanstack/react-router";
@@ -72,8 +73,8 @@ export function ActivityScreen({ search }: { search: ActivitySearch }) {
   );
 }
 
-function matches(t: Transaction, s: ActivitySearch, ds: Dataset, month: string | null): boolean {
-  if (month && monthOf(t.occurred_at) !== month) return false;
+function matches(t: Transaction, s: ActivitySearch, ds: Dataset, months: string[] | null): boolean {
+  if (months && !months.includes(monthOf(t.occurred_at))) return false;
   if (s.wallet && t.account_id !== s.wallet) return false;
   if (s.category && t.category_id !== s.category && !t.category_id?.startsWith(`${s.category}.`))
     return false;
@@ -99,15 +100,22 @@ function ActivityContent({ ds, now, search }: { ds: Dataset; now: string; search
   const [charge, setCharge] = useState<Recurring | null>(null);
   const deleted = useDeleted(ds);
   const current = monthOf(now);
-  // Unverified/untagged/search look across all months unless a month is picked.
-  const month = search.month ?? (search.filter || search.q || search.cp ? null : current);
+  // Until a month is closed it stays in view: the default is every open month (the current one plus any ended
+  // month still waiting to be closed). Unverified/untagged/search look across all months unless one is picked.
+  const open_ = useMemo(() => [...monthsToClose(ds, now), current], [ds, now, current]);
+  const scope = useMemo(
+    () => (search.month ? [search.month] : search.filter || search.q || search.cp ? null : open_),
+    [search.month, search.filter, search.q, search.cp, open_],
+  );
+  const month = scope?.[0] ?? null;
   const set = (patch: { [K in keyof ActivitySearch]?: ActivitySearch[K] | undefined }) =>
     void navigate({ to: "/activity", search: (prev: ActivitySearch) => clean({ ...prev, ...patch }) });
 
   const l = useMemo(() => lookup(ds), [ds]);
   const rows = useMemo(() => {
-    const list = ds.transactions.filter((t) => matches(t, search, ds, month));
-    // A plain month view opens each wallet with its brought-forward line (virtual while the month is open).
+    const list = ds.transactions.filter((t) => matches(t, search, ds, scope));
+    // A plain month view opens each wallet with its brought-forward line (virtual while the month is open);
+    // a multi-month view opens with its first month's.
     if (month && !search.filter && !search.q && !search.cp && !search.category) {
       const have = new Set(list.map((t) => t.id));
       for (const a of ds.accounts) {
@@ -118,27 +126,35 @@ function ActivityContent({ ds, now, search }: { ds: Dataset; now: string; search
       }
     }
     return list;
-  }, [ds, search, month, now]);
+  }, [ds, search, scope, month, now]);
   const spent = rows.reduce((s, t) => s + (t.flow === "spend" || t.flow === "fee" ? -t.amount : 0), 0);
   const untagged = rows.filter(needsTag).length;
   const disputed = rows.filter((t) => t.status === "disputed");
   // Fixed charges due now or within the week, on the plain current-month view.
   const soon = useMemo(() => {
-    if (month !== current || search.filter || search.q || search.cp || search.category) return [];
+    if (!scope?.includes(current) || search.filter || search.q || search.cp || search.category) return [];
     const weekOut = addDays(now.slice(0, 10), 7);
     return expectedCharges(ds, current, now).filter(
       (c) =>
         (!search.wallet || c.recurring.account_id === search.wallet) &&
         (c.status === "due" || (c.status === "upcoming" && c.due_date <= weekOut)),
     );
-  }, [ds, now, month, current, search]);
+  }, [ds, now, scope, current, search]);
   const months = useMemo(() => [...availableMonths(ds, now)].reverse(), [ds, now]);
   const txn = open ? (ds.transactions.find((t) => t.id === open) ?? null) : null;
   const cpName = search.cp ? l.counterparty.get(search.cp)?.name : undefined;
   const catName = search.category ? categoryPath(search.category, l) : null;
 
   const total = rows.every((t) => t.flow === "carry") ? null : formatRs(spent);
-  const when = month ? (month === current ? monthName(month) : monthLabel(month)) : "All months";
+  const span = (ms: string[]) =>
+    ms.length > 1
+      ? `${monthName(ms[0] ?? current)} – ${monthName(ms.at(-1) ?? current)}`
+      : monthName(current);
+  const when = !scope
+    ? "All months"
+    : scope.length > 1 || scope[0] === current
+      ? span(scope)
+      : monthLabel(scope[0] ?? current);
 
   return (
     <>
@@ -181,7 +197,7 @@ function ActivityContent({ ds, now, search }: { ds: Dataset; now: string; search
             options={[
               {
                 value: DEFAULT_MONTH,
-                label: search.filter || search.q || search.cp ? "All months" : monthName(current),
+                label: search.filter || search.q || search.cp ? "All months" : span(open_),
               },
               ...months.map((m) => ({ value: m, label: monthLabel(m) })),
             ]}

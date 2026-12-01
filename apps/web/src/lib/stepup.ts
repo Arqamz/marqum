@@ -21,12 +21,20 @@ function remember(res: StepUpResponse): string {
   return res.step_up_token;
 }
 
-/** Proves it's you for a closed-month edit. Resolves to a step-up token, or null if cancelled. */
-export async function stepUp(reason: string): Promise<string | null> {
+let inFlight: Promise<string | null> | null = null;
+
+/**
+ * Proves it's you for a closed-month edit. Resolves to a step-up token, or null if cancelled. Concurrent callers
+ * share one prompt, so two never stack (one hidden behind the other, waiting forever).
+ */
+export function stepUp(reason: string): Promise<string | null> {
   const valid = validStepUp();
-  if (valid) return valid;
-  if (isNative()) return nativeStepUp(reason);
-  return webStepUp(reason);
+  if (valid) return Promise.resolve(valid);
+  if (!inFlight)
+    inFlight = (isNative() ? nativeStepUp(reason) : webStepUp(reason)).finally(() => {
+      inFlight = null;
+    });
+  return inFlight;
 }
 
 async function nativeStepUp(reason: string): Promise<string | null> {

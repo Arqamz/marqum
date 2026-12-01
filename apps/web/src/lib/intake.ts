@@ -1,5 +1,11 @@
 import { type Dataset, dayLabel, execute, formatRs, karachiNow, monthOf } from "@marqum/core";
-import { pdfToLines, readCsvStatement, readPdfStatement, sha256Hex } from "@marqum/parsers";
+import {
+  detectStatementFile,
+  pdfToLines,
+  readCsvStatement,
+  readPdfStatement,
+  sha256Hex,
+} from "@marqum/parsers";
 import type { ParsedStatement } from "@marqum/schema";
 import { MarqumNative, type SharedFile } from "../native/marqum-native.ts";
 import { base64ToBytes, bytesToBase64 } from "./bytes.ts";
@@ -10,6 +16,8 @@ import { isPasswordError, loadPdfjs } from "./pdf.ts";
 import { isNative } from "./platform.ts";
 import { askSecret } from "./prompts.ts";
 import { toast } from "./toast.ts";
+
+const BANK = { sadapay: "SadaPay", nayapay: "NayaPay" } as const;
 
 export interface IncomingFile {
   name: string;
@@ -94,9 +102,12 @@ export async function ingestFile(
   // The inbox scan skips files it has seen. A file you pick or share yourself is always imported again: a
   // re-import is safe (it replaces the period, keeping your tags) and its toast says what changed.
   const interactive = opts.interactive ?? true;
-  if (!interactive && (seen?.status === "imported" || seen?.status === "discarded"))
+  // An "imported" file whose statement is gone (e.g. one misread as the other wallet's and then removed) is
+  // picked up again.
+  const stillThere = dataset.statements.some((s) => s.file_sha256 === sha256);
+  if (!interactive && (seen?.status === "discarded" || (seen?.status === "imported" && stillThere)))
     return { kind: "duplicate" };
-  if (!interactive && dataset.statements.some((s) => s.file_sha256 === sha256)) {
+  if (!interactive && stillThere) {
     await record({
       sha256,
       name: f.name,
@@ -140,6 +151,13 @@ export async function ingestFile(
   }
 
   const failed = parsed.checks.filter((c) => !c.ok).map((c) => c.label);
+  // A file named like one bank's statement but read as the other's is never imported silently.
+  const named = detectStatementFile(f.name);
+  if (named && named.bank !== parsed.bank)
+    failed.push(`Named like a ${BANK[named.bank]} statement but reads as ${BANK[parsed.bank]}`);
+  // The import itself refuses statements that would leave out most of what's already verified.
+  const preview = importSummary(dataset, parsed, f.name, sha256);
+  if (preview.error) failed.push(preview.error);
   if (failed.length > 0) {
     await record({
       sha256,
@@ -158,10 +176,9 @@ export async function ingestFile(
     return { kind: "needs_look", statement: parsed, failed };
   }
 
-  const summary = importSummary(dataset, parsed, f.name, sha256);
   await importParsed(sha256, f.name, parsed);
-  toast({ tone: "success", title: `Imported ${statementLabel(parsed)}`, detail: summary.text });
-  return { kind: "imported", statement: parsed, added: summary.added };
+  toast({ tone: "success", title: `Imported ${statementLabel(parsed)}`, detail: preview.text });
+  return { kind: "imported", statement: parsed, added: preview.added };
 }
 
 /**
@@ -173,7 +190,7 @@ export function importSummary(
   statement: ParsedStatement,
   name: string,
   sha256: string,
-): { added: number; text: string } {
+): { added: number; text: string; error: string | null } {
   let n = 0;
   const out = execute(
     ds,
@@ -191,11 +208,15 @@ export function importSummary(
     count("added") ? `${count("added")} new` : "",
     count("matched") ? `${count("matched")} verified` : "",
     count("updated") ? `${count("updated")} updated` : "",
-    count("removed") ? `${count("removed")} removed` : "",
+    count("missing") ? `${count("missing")} verified but missing here (kept)` : "",
     count("waiting") ? `${count("waiting")} not posted yet` : "",
     count("disputed") ? `${count("disputed")} not on the statement` : "",
   ].filter(Boolean);
-  return { added: count("added"), text: parts.length ? parts.join(" · ") : "No changes: already up to date" };
+  return {
+    added: count("added"),
+    text: parts.length ? parts.join(" · ") : "No changes: already up to date",
+    error: out.ok ? null : (out.message ?? out.error ?? "This statement can't be imported"),
+  };
 }
 
 async function record(e: Omit<IntakeEntry, "seen_at">): Promise<void> {
@@ -213,6 +234,10 @@ export async function importAnyway(sha256: string): Promise<void> {
   if (!e?.statement) return;
   const { dataset } = await loadDataset();
   const summary = importSummary(dataset, e.statement, e.name, sha256);
+  if (summary.error) {
+    toast({ tone: "error", title: `Can't import ${statementLabel(e.statement)}`, detail: summary.error });
+    return;
+  }
   await importParsed(sha256, e.name, e.statement);
   toast({ tone: "success", title: `Imported ${statementLabel(e.statement)}`, detail: summary.text });
 }

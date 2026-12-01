@@ -25,6 +25,8 @@ export const syncState = createStore<{
 });
 
 const BATCH = 200;
+/** How long sync waits for a closed-month confirmation before giving up on that change. */
+const STEP_UP_WAIT_MS = 120_000;
 const syncedListeners = new Set<() => void>();
 /** Called after every successful sync (reminders reschedule here). */
 export function onSynced(l: () => void): () => void {
@@ -120,10 +122,14 @@ async function push(): Promise<void> {
     if (needStepUp.length > 0) {
       const again = needStepUp.filter((e) => steppedUp.has(e.id));
       for (const e of needStepUp) steppedUp.add(e.id);
+      // Never let one unanswered prompt stall sync (and every later save) forever.
       const ok =
         again.length > 0
           ? null
-          : await stepUp(`${describeCommand(needStepUp[0]?.command)} is in a closed month`).catch(() => null);
+          : await Promise.race([
+              stepUp(`${describeCommand(needStepUp[0]?.command)} is in a closed month`).catch(() => null),
+              new Promise<null>((r) => setTimeout(() => r(null), STEP_UP_WAIT_MS)),
+            ]);
       if (!ok) {
         await db.outbox.bulkDelete(needStepUp.map((e) => e.seq).filter((s): s is number => s !== undefined));
         for (const e of needStepUp)
