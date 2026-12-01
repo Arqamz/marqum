@@ -162,7 +162,20 @@ describe("opening balance (first-month b/f)", () => {
     };
     const reimport = execute(
       typed,
-      importCmd(parsed("nayapay", "2026-11-01", "2026-11-07", [], 500000, 500000), "c".repeat(64)),
+      importCmd(
+        parsed(
+          "nayapay",
+          "2026-11-01",
+          "2026-11-07",
+          [
+            srow("naya:1", "2026-11-03T18:30", -300000, "POS Purchase SHELL 001 KARACHI"),
+            srow("naya:2", "2026-11-04T09:00", 100000, "Incoming fund transfer from Test User SadaPay"),
+          ],
+          500000,
+          300000,
+        ),
+        "c".repeat(64),
+      ),
       ctx(DEC2),
     );
     expect(bf(apply(typed, reimport.mutations), "nayapay", "2026-11")).toMatchObject({
@@ -202,8 +215,9 @@ describe("opening balance (first-month b/f)", () => {
       importCmd(parsed("nayapay", "2026-11-01", "2026-11-30", []), "d".repeat(64)),
       ctx(DEC2),
     );
-    expect(out.result).toMatchObject({ removed: 2 });
-    expect(rowsOf(out.mutations, "transactions").some((r) => String(r.id).startsWith("carry:"))).toBe(false);
+    // an empty statement over a month of verified rows is refused outright
+    expect(out.error).toBe("invalid");
+    expect(out.mutations).toEqual([]);
   });
   it("can't be changed once the first month is closed", () => {
     const closed = run(november(), cmd("closeMonth", { month: "2026-11" }));

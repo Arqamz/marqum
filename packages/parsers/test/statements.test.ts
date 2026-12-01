@@ -289,3 +289,31 @@ describe("SadaPay PDF", () => {
 it("rejects unknown PDFs", async () => {
   await expect(readPdfStatement([L(1, 700, [20, "Some other bank"])])).rejects.toBeInstanceOf(StatementError);
 });
+
+describe("bank detection reads only the header", () => {
+  it("a SadaPay statement with a transfer to NayaPay stays SadaPay", async () => {
+    const lines = [
+      ...SADAPAY_LINES.slice(0, 9),
+      L(1, 380, [46, "4 Nov, 2026"], [210, "To TEST (NayaPay) testuser@nayapay"]),
+      L(1, 374, [496, "- 0.00"]),
+      L(1, 368, [58, "09:00 PM"], [210, "(Outgoing transfer)"]),
+      ...SADAPAY_LINES.slice(9),
+    ];
+    const st = await readPdfStatement(lines);
+    expect(st.bank).toBe("sadapay");
+    expect(st.rows.some((r) => /NayaPay/.test(r.description))).toBe(true);
+  });
+  it("a NayaPay CSV is recognised by its header keys, not by a row mentioning it", async () => {
+    await expect(
+      readCsvStatement("TIMESTAMP,TYPE,DESCRIPTION,AMOUNT\n1,Raast,To nayapay,1"),
+    ).rejects.toBeInstanceOf(StatementError);
+  });
+  it("a header matching both banks is refused rather than guessed", async () => {
+    await expect(
+      readPdfStatement([
+        L(1, 700, [20, "Account transactions from 1 November 2026 - 7 November 2026"]),
+        L(1, 690, [20, "testuser@nayapay"]),
+      ]),
+    ).rejects.toBeInstanceOf(StatementError);
+  });
+});

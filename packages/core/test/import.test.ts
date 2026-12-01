@@ -38,7 +38,7 @@ describe("importStatement: first import", () => {
       added: 3,
       updated: 0,
       unchanged: 0,
-      removed: 0,
+      missing: 0,
       matched: 0,
       disputed: 0,
     });
@@ -85,7 +85,7 @@ describe("importStatement: replace semantics", () => {
       added: 0,
       updated: 0,
       unchanged: 3,
-      removed: 0,
+      missing: 0,
       matched: 0,
       disputed: 0,
     });
@@ -108,20 +108,50 @@ describe("importStatement: replace semantics", () => {
       description: "Outgoing fund transfer to Danish Ahmed (corrected)",
     };
     const out = execute(tagged, importCmd(NOV1_7([changed, R2, R3])), ctx());
-    expect(out.result).toMatchObject({ added: 0, updated: 1, unchanged: 2, removed: 0 });
+    expect(out.result).toMatchObject({ added: 0, updated: 1, unchanged: 2, missing: 0 });
     const row = apply(tagged, out.mutations).transactions.find((t) => t.external_id === "naya:1");
     expect(row).toMatchObject({ id: t1?.id, amount: -55000, category_id: "food.friends", reason: "lunch" });
   });
-  it("a row missing from the new statement is deleted", () => {
+  it("a row missing from the new statement is kept, tagged, as not on the statement", () => {
     const { ds } = imported();
-    const out = execute(ds, importCmd(NOV1_7([R1, R3])), ctx());
-    expect(out.result).toMatchObject({ removed: 1, unchanged: 2 });
-    expect(
-      apply(ds, out.mutations)
-        .transactions.filter((t) => t.flow !== "carry")
-        .map((t) => t.external_id)
-        .sort(),
-    ).toEqual(["naya:1", "naya:3"]);
+    const t2 = ds.transactions.find((t) => t.external_id === "naya:2");
+    const tagged = apply(
+      ds,
+      execute(ds, cmd("tagTransaction", { txn_id: t2?.id ?? "", reason: "fuel run" }), ctx()).mutations,
+    );
+    const out = execute(tagged, importCmd(NOV1_7([R1, R3])), ctx());
+    expect(out.result).toMatchObject({ missing: 1, unchanged: 2 });
+    const after = apply(tagged, out.mutations);
+    expect(after.transactions.find((t) => t.id === t2?.id)).toMatchObject({
+      deleted: false,
+      status: "disputed",
+      reason: "fuel run",
+    });
+    // the next statement that names it again verifies the same row
+    const back = execute(after, importCmd(NOV1_7()), ctx());
+    expect(back.result).toMatchObject({ added: 0, missing: 0 });
+    expect(apply(after, back.mutations).transactions.find((t) => t.id === t2?.id)).toMatchObject({
+      status: "verified",
+      reason: "fuel run",
+    });
+  });
+  it("never deletes a verified row: an import only ever writes live rows", () => {
+    const { ds } = imported();
+    for (const rows of [[R1, R3], [R3], [R1, R2, R3]]) {
+      const out = execute(ds, importCmd(NOV1_7(rows)), ctx());
+      for (const m of out.mutations) if (m.table === "transactions") expect(m.row.deleted).not.toBe(true);
+    }
+  });
+  it("refuses another wallet's statement misread as this one, changing nothing", () => {
+    const { ds } = imported();
+    // a SadaPay PDF once read as NayaPay: no rows (or unrelated ones) for a period full of verified NayaPay rows
+    const empty = execute(ds, importCmd(parsed("nayapay", "2026-11-01", "2026-12-01", [])), ctx());
+    expect(empty.error).toBe("invalid");
+    expect(empty.message).toMatch(/leaves out 3 of the 3 NayaPay/);
+    const other = parsed("nayapay", "2026-11-01", "2026-11-07", [
+      srow("naya:x", "2026-11-04T10:00", -123, "To TEST (NayaPay)"),
+    ]);
+    expect(execute(ds, importCmd(other), ctx()).error).toBe("invalid");
   });
   it("only touches the statement's wallet and period", () => {
     const { ds } = imported();
@@ -129,9 +159,9 @@ describe("importStatement: replace semantics", () => {
       srow("naya:4", "2026-11-09T10:00", -1000, "POS Purchase CAFE ONE"),
     ]);
     const out = execute(ds, importCmd(later), ctx());
-    expect(out.result).toMatchObject({ added: 1, removed: 0 });
+    expect(out.result).toMatchObject({ added: 1, missing: 0 });
     const sada = parsed("sadapay", "2026-11-01", "2026-11-07", []);
-    expect(execute(ds, importCmd(sada), ctx()).result).toMatchObject({ removed: 0 });
+    expect(execute(ds, importCmd(sada), ctx()).result).toMatchObject({ missing: 0 });
   });
   it("replaces its own balance anchors on re-import with a corrected closing", () => {
     const { ds } = imported();
@@ -285,7 +315,7 @@ describe("importStatement: SadaPay re-parse and the statement holder", () => {
       "Food Panda 18th Floor, Office # 1-4, Karachi Si Pak",
     );
     const out = execute(ds, importCmd(SADA([OTHER, newCard]), "b".repeat(64)), ctx());
-    expect(out.result).toMatchObject({ added: 0, updated: 2, removed: 0 });
+    expect(out.result).toMatchObject({ added: 0, updated: 2, missing: 0 });
     ds = apply(ds, out.mutations);
     const live = ds.transactions.filter((t) => !t.deleted && t.source === "statement");
     expect(live).toHaveLength(2);

@@ -190,6 +190,8 @@ const categoryExists = (ds: Dataset, id: string | null | undefined) =>
 
 // ───────────────────────── importStatement ─────────────────────────
 
+const ACCOUNT_LABEL: Record<AccountId, string> = { sadapay: "SadaPay", nayapay: "NayaPay" };
+
 function importStatement(ds: Dataset, a: CommandArgs<"importStatement">, ctx: ExecContext): Outcome {
   const st = a.statement;
   const acc: AccountId = st.bank;
@@ -213,8 +215,10 @@ function importStatement(ds: Dataset, a: CommandArgs<"importStatement">, ctx: Ex
   const ignored = st.rows.length - tracked.length;
   // system rows (b/f, c/f) are never touched by an import
   const accTxns = ds.transactions.filter((t) => !t.deleted && t.account_id === acc && t.source !== "system");
+  // A row the bank has printed keeps its identity (and your tags) by external id: a live verified row, or one an
+  // earlier statement verified that a later one left out ("not on the statement").
   const verifiedByExt = new Map<string, Transaction>();
-  for (const t of accTxns) if (t.status === "verified" && t.external_id) verifiedByExt.set(t.external_id, t);
+  for (const t of accTxns) if (t.external_id && t.statement_id) verifiedByExt.set(t.external_id, t);
 
   // Statement row: same wallet + same period → same statement (re-import).
   const sameStmt = ds.statements.find(
@@ -290,7 +294,7 @@ function importStatement(ds: Dataset, a: CommandArgs<"importStatement">, ctx: Ex
   let added = 0;
   let updated = 0;
   let unchanged = 0;
-  let removed = 0;
+  let missing = 0;
   let matched = 0;
   let disputed = 0;
   let waiting = 0;
@@ -318,7 +322,7 @@ function importStatement(ds: Dataset, a: CommandArgs<"importStatement">, ctx: Ex
     const bankChanged = ["occurred_at", "amount", "description", "bank_type", "fee", "balance_after"].some(
       (k) => (ex as Record<string, unknown>)[k] !== (next as Record<string, unknown>)[k],
     );
-    if (bankChanged) updated++;
+    if (bankChanged || ex.status !== "verified") updated++;
     else unchanged++;
     if (changedFields(ex, next).length || ex.statement_id !== statementId)
       mutations.push(mut("transactions", { ...next, updated_at: now }));
@@ -455,13 +459,24 @@ function importStatement(ds: Dataset, a: CommandArgs<"importStatement">, ctx: Ex
     mutations.push(mut("transactions", row));
   }
 
+  // An import never deletes a verified row. One this statement leaves out becomes "not on the statement" with its
+  // tags intact, for you to keep or delete. A statement that leaves out most of what is already verified for its
+  // period isn't this wallet's statement at all (a misread file): refuse it and change nothing.
   const keep = new Set(tracked.map((r) => r.external_id));
-  for (const t of accTxns) {
-    if (t.status !== "verified" || t.occurred_at < rangeFrom || t.occurred_at > toDT) continue;
-    if (t.external_id && keep.has(t.external_id)) continue;
-    if (rekeyed.has(t.id)) continue;
-    removed++;
-    mutations.push(tombstone("transactions", t, { updated_at: now }));
+  const verifiedInRange = accTxns.filter(
+    (t) => t.status === "verified" && t.occurred_at >= rangeFrom && t.occurred_at <= toDT,
+  );
+  const left = verifiedInRange.filter(
+    (t) => !(t.external_id && keep.has(t.external_id)) && !rekeyed.has(t.id) && !matchedIds.has(t.id),
+  );
+  if (left.length > 0 && (tracked.length === 0 || left.length * 2 > verifiedInRange.length))
+    return fail(
+      "invalid",
+      `This statement leaves out ${left.length} of the ${verifiedInRange.length} ${ACCOUNT_LABEL[acc]} transactions already verified for ${st.from} – ${st.to}. It doesn't look like a ${ACCOUNT_LABEL[acc]} statement, so nothing was changed.`,
+    );
+  for (const t of left) {
+    missing++;
+    mutations.push(mut("transactions", { ...t, status: "disputed", updated_at: now }));
   }
   // Not on the statement: disputed, unless it's from the statement's last few days (card payments post late) —
   // those stay provisional and wait for the next statement.
@@ -531,7 +546,7 @@ function importStatement(ds: Dataset, a: CommandArgs<"importStatement">, ctx: Ex
     added,
     updated,
     unchanged,
-    removed,
+    missing,
     matched,
     disputed,
     waiting,

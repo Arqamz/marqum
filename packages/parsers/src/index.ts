@@ -12,5 +12,11 @@ export {
   parseNotification,
 } from "./notifications.ts";
 export { type Cell, type Line, type PdfjsLike, pdfToLines } from "./pdf-lines.ts";
-export { extractReason, readCsvStatement, readPdfStatement, StatementError } from "./statements.ts";
+export {
+  detectPdfBank,
+  extractReason,
+  readCsvStatement,
+  readPdfStatement,
+  StatementError,
+} from "./statements.ts";
 export { parseAmount, parseDate, sha256Hex } from "./util.ts";
