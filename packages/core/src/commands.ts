@@ -14,6 +14,7 @@ import {
   type TableName,
   type Transaction,
 } from "@marqum/schema";
+import { trackedMonths } from "./analytics.ts";
 import { carryId, carryRow, OPENING_FROM_STATEMENT, OPENING_SET_BY_YOU } from "./carry.ts";
 import {
   classify,
@@ -31,7 +32,7 @@ import {
   trackingStartMonth,
   USER_RULE_PRIORITY,
 } from "./dataset.ts";
-import { balanceAt, goalSaved } from "./ledger.ts";
+import { balanceAt, goalSaved, subRupeeDrift } from "./ledger.ts";
 import { formatRs } from "./money.ts";
 import { matchProvisional, SETTLE_DAYS } from "./reconcile.ts";
 import {
@@ -1008,12 +1009,12 @@ function setSettingCmd(_ds: Dataset, a: CommandArgs<"setSetting">): Outcome {
   if (a.key === "tracking_start") return fail("invalid", "change tracking start with resetLedger");
   if (a.key === "allocation_sadapay" && a.value !== "" && !/^\d+$/.test(a.value))
     return fail("invalid", "allocation_sadapay must be empty or a non-negative integer (paisa)");
-  if (a.key === "recurring_dismissed" && a.value !== "") {
+  if ((a.key === "recurring_dismissed" || a.key === "bin_forgotten") && a.value !== "") {
     try {
       const v: unknown = JSON.parse(a.value);
       if (!Array.isArray(v) || !v.every((x) => typeof x === "string")) throw new Error("not a string array");
     } catch {
-      return fail("invalid", "recurring_dismissed must be empty or a JSON array of strings");
+      return fail("invalid", `${a.key} must be empty or a JSON array of strings`);
     }
   }
   if (a.key === "forecast" && a.value !== "") {
@@ -1040,8 +1041,12 @@ function closeMonth(ds: Dataset, a: CommandArgs<"closeMonth">, ctx: ExecContext)
   const carries: Mutation[] = [];
   for (const acc of accountIds(ds)) {
     const closing = balanceAt(ds, acc, end);
+    // The new month opens at the bank's figure: a sub-rupee rounding gap left in this month moves into its b/f.
+    const drift = subRupeeDrift(ds, acc, a.month);
     carries.push(mut("transactions", carryRow("cf", acc, a.month, -closing, ctx.now)));
-    carries.push(mut("transactions", carryRow("bf", acc, next, closing, ctx.now)));
+    carries.push(
+      mut("transactions", carryRow("bf", acc, next, closing + drift, ctx.now, drift ? ROUNDED : null)),
+    );
   }
   return ok([
     ...carries,
@@ -1127,6 +1132,40 @@ function ensureOpening(ds: Dataset, ctx: ExecContext): Mutation[] {
         "transactions",
         carryRow("bf", acc, month, st?.opening ?? 0, ctx.now, st ? OPENING_FROM_STATEMENT : null),
       ),
+    );
+  }
+  return out;
+}
+
+const ROUNDED = "Rounded to match the bank";
+
+/**
+ * Sub-rupee rounding is never left "unaccounted": when the latest balance stated in an open month is off from the
+ * ledger by less than Rs 1, the first open month's b/f absorbs it (that b/f is dated before the stated balance,
+ * so the gap becomes 0 and this is idempotent). A first-month opening taken from a statement is left alone.
+ */
+function ensureRounding(ds: Dataset, ctx: ExecContext): Mutation[] {
+  if (ds.accounts.length === 0) return [];
+  const months = trackedMonths(ds, ctx.now).filter((m) => !isClosed(ds, m));
+  const first = months[0];
+  if (!first) return [];
+  const out: Mutation[] = [];
+  for (const acc of accountIds(ds)) {
+    const bf = ds.transactions.find((t) => t.id === carryId("bf", acc, first) && !t.deleted);
+    if (!bf || bf.reason === OPENING_FROM_STATEMENT) continue;
+    const drift =
+      [...months]
+        .reverse()
+        .map((m) => subRupeeDrift(ds, acc, m))
+        .find((d) => d !== 0) ?? 0;
+    if (drift === 0) continue;
+    out.push(
+      mut("transactions", {
+        ...bf,
+        amount: bf.amount + drift,
+        reason: bf.reason ?? ROUNDED,
+        updated_at: ctx.now,
+      }),
     );
   }
   return out;
@@ -1222,6 +1261,8 @@ export function execute(ds: Dataset, command: Command, ctx: ExecContext): Comman
     return fail("step_up_required", "confirm with fingerprint or passkey");
   const out = guardClosed(ds, cmd, ctx, run(ds, cmd, ctx));
   if (!out.ok) return out;
-  const extra = ensureOpening(applyMutations(ds, out.mutations), ctx);
-  return { ...out, mutations: dedupe([...out.mutations, ...extra]) };
+  const opened = applyMutations(ds, out.mutations);
+  const extra = ensureOpening(opened, ctx);
+  const rounding = ensureRounding(applyMutations(opened, extra), ctx);
+  return { ...out, mutations: dedupe([...out.mutations, ...extra, ...rounding]) };
 }

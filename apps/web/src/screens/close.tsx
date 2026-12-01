@@ -29,6 +29,7 @@ import { enqueue } from "../lib/commands.ts";
 import { monthName } from "../lib/months.ts";
 import { reminderMonth } from "../lib/reminders.ts";
 import { stepUp } from "../lib/stepup.ts";
+import { toast } from "../lib/toast.ts";
 import { isTracked, trackedMonthsUpTo } from "../lib/tracking.ts";
 
 /** The /close route (old links): the close sheet over Home; dismissing it goes home. */
@@ -105,7 +106,6 @@ export function CloseSheet({
   const checklist = server && !server.can_close ? server : local;
   const [snapshot, setSnapshot] = useState<string | null>(null);
   const [reopen, setReopen] = useState(false);
-  const [closing, setClosing] = useState(false);
   const record = ds.months.find((m) => m.id === month);
   const months = trackedMonthsUpTo(ds, now).slice(-6);
   const blocking = checklist.items.filter((i) => !i.ok && i.severity === "block");
@@ -132,14 +132,15 @@ export function CloseSheet({
                   variant="primary"
                   size="lg"
                   disabled={!checklist.can_close}
-                  loading={closing}
-                  onClick={async () => {
-                    setClosing(true);
-                    try {
-                      await enqueue("closeMonth", { month });
-                    } finally {
-                      setClosing(false);
-                    }
+                  onClick={() => {
+                    // queued locally and shown at once; sync seals it on the server
+                    enqueue("closeMonth", { month }).catch((e: unknown) =>
+                      toast({
+                        tone: "error",
+                        title: `Couldn't close ${monthName(month)}`,
+                        detail: e instanceof Error ? e.message : String(e),
+                      }),
+                    );
                   }}
                 >
                   Close {monthName(month)}

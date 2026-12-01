@@ -269,6 +269,8 @@ export const SETTINGS = {
   forecast: "",
   /** JSON array of "Looks recurring" suggestions you dismissed: "<wallet>:<key>" or "cp:<counterparty id>" */
   recurring_dismissed: "",
+  /** JSON array of deleted transaction ids you deleted forever: gone from Activity › Deleted */
+  bin_forgotten: "",
 } as const;
 
 export const TABLES = {

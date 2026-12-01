@@ -4,7 +4,7 @@
  */
 import type { AccountId, BalanceEntry, Goal, Loan, Recurring, Transaction } from "@marqum/schema";
 import { carryId, isCf, OPENING_FROM_STATEMENT, OPENING_SET_BY_YOU } from "./carry.ts";
-import { numericSetting, trackingStart, trackingStartMonth } from "./dataset.ts";
+import { isClosed, numericSetting, trackingStart, trackingStartMonth } from "./dataset.ts";
 import { formatRs } from "./money.ts";
 import { addMonths, completeMonthsBefore, dayLabel, daysInMonth, monthOf } from "./time.ts";
 import type { Dataset, GoalStatus, LoanStatus, WalletPosition } from "./types.ts";
@@ -217,6 +217,22 @@ export const monthlyEquivalent = (r: Pick<Recurring, "amount" | "cadence">): num
 /** Balance you stated (manual entry) or the bank stated (notification "available balance"). */
 const isStatedBalance = (b: BalanceEntry) => b.source === "manual" || b.source === "notification";
 
+/** Differences under Rs 1 between the bank's balance and the ledger are rounding, never a missing transaction. */
+export const SUB_RUPEE = 100;
+
+/**
+ * The ledger's sub-rupee drift from the latest balance stated in `month` (by you, a notification or a statement
+ * closing): stated − ledger at that instant when 0 < |drift| < Rs 1, else 0. Bigger gaps are real and stay visible.
+ */
+export function subRupeeDrift(ds: Dataset, account: AccountId, month: string): number {
+  const s = assertions(ds, account)
+    .filter((b) => b.source !== "statement_open" && monthOf(b.as_of) === month)
+    .at(-1);
+  if (!s) return 0;
+  const gap = s.balance - balanceAt(ds, account, s.as_of);
+  return gap !== 0 && Math.abs(gap) < SUB_RUPEE ? gap : 0;
+}
+
 /** Latest manual/notification balance for the wallet on or after tracking start. */
 export const latestStatedBalance = (ds: Dataset, account: AccountId): BalanceEntry | undefined =>
   assertions(ds, account).filter(isStatedBalance).at(-1);
@@ -289,7 +305,13 @@ export function walletPosition(ds: Dataset, account: AccountId): WalletPosition 
     if (t.status !== "verified") provisional_delta += t.amount;
   }
   const stated = latestStatedBalance(ds, account);
-  const unaccounted = stated ? stated.balance - balanceAt(ds, account, stated.as_of) : 0;
+  // A balance stated in a closed month was settled when it closed; sub-rupee gaps are rounding (absorbed into
+  // the open month's b/f by execute), so neither counts as unaccounted.
+  const gap =
+    stated && !isClosed(ds, monthOf(stated.as_of))
+      ? stated.balance - balanceAt(ds, account, stated.as_of)
+      : 0;
+  const unaccounted = Math.abs(gap) < SUB_RUPEE ? 0 : gap;
   const name = acc?.name ?? account;
   let verified_until: string | null = null;
   for (const s of ds.statements)

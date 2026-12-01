@@ -1,9 +1,12 @@
 import {
   type Dataset,
   formatRs,
+  isClosed,
   MATCH_WINDOW_MINUTES,
   minutesBetween,
+  monthOf,
   POSTING_LAG_MINUTES,
+  setting,
   trackingStart,
 } from "@marqum/core";
 import type { Recurring, Transaction } from "@marqum/schema";
@@ -109,8 +112,33 @@ export function useDeleted(ds: Dataset | undefined): DeletedRow[] {
   if (!ds) return [];
   const start = `${trackingStart(ds)}T00:00`;
   const live = new Set(ds.transactions.map((t) => t.id));
+  const forgotten = forgottenIds(ds);
+  // A closed month is sealed: what was deleted from it is gone for good, and so is what you deleted forever.
   return rows
-    .filter((t) => t.occurred_at >= start && !live.has(t.id))
+    .filter(
+      (t) =>
+        t.occurred_at >= start &&
+        !live.has(t.id) &&
+        !forgotten.has(t.id) &&
+        !isClosed(ds, monthOf(t.occurred_at)),
+    )
     .sort((a, b) => b.occurred_at.localeCompare(a.occurred_at))
     .map((txn) => ({ txn, twin: verifiedTwin(ds, txn) }));
+}
+
+/** Deleted rows you removed from the bin for good (setting `bin_forgotten`, synced to every device). */
+export function forgottenIds(ds: Dataset): Set<string> {
+  try {
+    const v: unknown = JSON.parse(setting(ds, "bin_forgotten") || "[]");
+    return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+/** Delete forever: the rows leave Activity › Deleted and can't be restored. */
+export async function forgetDeleted(ds: Dataset, ids: string[]): Promise<void> {
+  const next = forgottenIds(ds);
+  for (const id of ids) next.add(id);
+  await enqueue("setSetting", { key: "bin_forgotten", value: JSON.stringify([...next].sort()) });
 }

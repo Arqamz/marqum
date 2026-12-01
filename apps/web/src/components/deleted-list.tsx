@@ -3,10 +3,11 @@ import { List, ListItem } from "@astryxdesign/core/List";
 import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 import { type Dataset, dayLabel } from "@marqum/core";
-import { type DeletedRow, restoreRow } from "../lib/restore.ts";
+import { type DeletedRow, forgetDeleted, restoreRow } from "../lib/restore.ts";
 import { lookup, timeOf, txnTitle } from "../lib/view.ts";
 import { Money } from "./money.tsx";
 import { Button } from "./ui/button.tsx";
+import { ConfirmButton } from "./ui/confirm-button.tsx";
 import { Sheet } from "./ui/sheet.tsx";
 
 /** Deleted unverified rows with Restore. A row that has since turned up on a statement says so instead. */
@@ -35,6 +36,13 @@ export function DeletedList({ ds, rows, inset }: { ds: Dataset; rows: DeletedRow
                   Restore
                 </Button>
               )}
+              <ConfirmButton
+                size="sm"
+                width={null}
+                label="Delete forever"
+                confirm="Tap again"
+                onConfirm={() => void forgetDeleted(ds, [txn.id])}
+              />
             </HStack>
           }
         />
@@ -59,7 +67,7 @@ export function DeletedSheet({
       open={open}
       onOpenChange={(o) => !o && onClose()}
       title={rows.length === 1 ? "1 deleted row" : `${rows.length} deleted rows`}
-      description="Unverified rows you deleted. Restored rows wait for the next statement to verify them."
+      description="Unverified rows you deleted from open months. Restored rows wait for the next statement to verify them; closing a month empties its rows from here."
     >
       {rows.length === 0 ? (
         <Text color="secondary">Nothing deleted.</Text>

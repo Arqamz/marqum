@@ -28,7 +28,7 @@ import { enqueue, newId } from "../lib/commands.ts";
 import { monthName } from "../lib/months.ts";
 import { activeSubscriptions, kindFor } from "../lib/recurring.ts";
 import { deleteUnverified } from "../lib/restore.ts";
-import { stepUp } from "../lib/stepup.ts";
+import { toast } from "../lib/toast.ts";
 import { escapeRegex, FLOW_LABEL, IN_FLOWS, lookup, OUT_FLOWS, timeOf, txnTitle } from "../lib/view.ts";
 import { CategoryPicker } from "./category-picker.tsx";
 import { useDataset } from "./dataset-provider.tsx";
@@ -138,7 +138,6 @@ function TagForm({
   const pickedSub = subscriptions.find(
     (r) => r.category_id === category && (r.counterparty_id === null || r.counterparty_id === counterparty),
   );
-  const [saving, setSaving] = useState(false);
   // unverified rows: the amount (same direction), time and wallet can be fixed
   const editable = txn.status !== "verified" && txn.source !== "system";
   const [fixAmount, setFixAmount] = useState(String(Math.abs(txn.amount) / 100));
@@ -257,43 +256,39 @@ function TagForm({
     .filter(Boolean)
     .join(" · ");
 
-  async function save() {
-    setSaving(true);
-    try {
-      if (closed) {
-        const ok = await stepUp(`${monthName(monthOf(txn.occurred_at))} is closed`);
-        if (!ok) return;
-      }
-      if (factsChanged && newAmount !== null)
-        await enqueue("editProvisional", {
-          txn_id: txn.id,
-          amount: newAmount,
-          occurred_at: fixAt,
-          account_id: fixWallet,
-        });
+  // Offline first: Save closes the sheet at once and queues the change; the UI shows it straight away and sync
+  // reconciles later. A closed-month edit is confirmed (fingerprint/passcode) by sync, never by this button.
+  function save() {
+    const linkedTxn =
+      flow === "reimbursement" && linked ? ds.transactions.find((t) => t.id === linked) : undefined;
+    const finalReason =
+      reason.trim() || (linkedTxn ? `Payback for “${txnTitle(linkedTxn, lookup(ds))}”` : null);
+    const tag = {
+      txn_id: txn.id,
+      reason: finalReason,
+      category_id: showCategory ? category : null,
+      ...(counterparty !== txn.counterparty_id ? { counterparty_id: counterparty } : {}),
+      ...(closed
+        ? {}
+        : {
+            flow,
+            loan_id: flow === "loan_repay" || flow === "loan_in" ? loanId : null,
+            linked_txn_id: flow === "reimbursement" ? linked : null,
+            ...(remember && pattern ? { remember: { pattern } } : {}),
+          }),
+    };
+    const facts =
+      factsChanged && newAmount !== null
+        ? { txn_id: txn.id, amount: newAmount, occurred_at: fixAt, account_id: fixWallet }
+        : null;
+    onDone();
+    void (async () => {
+      if (facts) await enqueue("editProvisional", facts);
       await saveRepeat();
-      const linkedTxn =
-        flow === "reimbursement" && linked ? ds.transactions.find((t) => t.id === linked) : undefined;
-      const finalReason =
-        reason.trim() || (linkedTxn ? `Payback for “${txnTitle(linkedTxn, lookup(ds))}”` : null);
-      await enqueue("tagTransaction", {
-        txn_id: txn.id,
-        reason: finalReason,
-        category_id: showCategory ? category : null,
-        ...(counterparty !== txn.counterparty_id ? { counterparty_id: counterparty } : {}),
-        ...(closed
-          ? {}
-          : {
-              flow,
-              loan_id: flow === "loan_repay" || flow === "loan_in" ? loanId : null,
-              linked_txn_id: flow === "reimbursement" ? linked : null,
-              ...(remember && pattern ? { remember: { pattern } } : {}),
-            }),
-      });
-      onDone();
-    } finally {
-      setSaving(false);
-    }
+      await enqueue("tagTransaction", tag);
+    })().catch((e: unknown) =>
+      toast({ tone: "error", title: "Couldn't save", detail: e instanceof Error ? e.message : String(e) }),
+    );
   }
 
   return (
@@ -302,7 +297,7 @@ function TagForm({
       gap={5}
       onSubmit={(e) => {
         e.preventDefault();
-        void save();
+        save();
       }}
     >
       {closed ? (
@@ -494,14 +489,7 @@ function TagForm({
             {`“${backing?.name}” is tracked as a ${backing?.cadence} charge. Saving with “Once” stops tracking it.`}
           </Text>
         ) : null}
-        <Button
-          type="submit"
-          variant="primary"
-          size="lg"
-          loading={saving}
-          width="full"
-          disabled={!factsValid}
-        >
+        <Button type="submit" variant="primary" size="lg" width="full" disabled={!factsValid}>
           {saveLabel}
         </Button>
         {txn.status !== "verified" ? (

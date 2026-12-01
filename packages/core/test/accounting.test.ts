@@ -15,9 +15,22 @@ import {
 import { buildSnapshot, closeChecklist } from "../src/close.ts";
 import { execute } from "../src/commands.ts";
 import { applyMutations, emptyDataset, seedMutations, trackingStart } from "../src/dataset.ts";
-import { balanceAt } from "../src/ledger.ts";
+import { balanceAt, walletPosition } from "../src/ledger.ts";
 import type { Dataset } from "../src/types.ts";
-import { apply, cmd, ctx, importCmd, parsed, prov, rowsOf, seeded, srow, txn, withRows } from "./builders.ts";
+import {
+  apply,
+  bal,
+  cmd,
+  ctx,
+  importCmd,
+  parsed,
+  prov,
+  rowsOf,
+  seeded,
+  srow,
+  txn,
+  withRows,
+} from "./builders.ts";
 
 const DEC2 = "2026-12-02T10:00";
 const run = (ds: Dataset, c: ReturnType<typeof cmd>, now = DEC2, steppedUp = false) => {
@@ -431,5 +444,52 @@ describe("category breakdown", () => {
     expect(d.daily).toHaveLength(31);
     expect(d.daily[0]).toEqual({ date: "2026-12-01", value: 500000 });
     expect(categoryMonthDetail(ds, "car", "2026-11", NOW).change_pct).toBeNull();
+  });
+});
+
+describe("sub-rupee rounding is never left unaccounted", () => {
+  const withStated = (ds: Dataset, account: "sadapay" | "nayapay", as_of: string, balance: number) =>
+    withRows(ds, { balances: [...ds.balances, bal(account, as_of, balance, { source: "notification" })] });
+
+  it("an open month's opening absorbs a gap under Rs 1, so the wallet matches the bank", () => {
+    // ledger 100.00 on 20 Nov, the bank said 100.61
+    const ds = withStated(november(), "sadapay", "2026-11-20T10:00", 10061);
+    const after = run(ds, cmd("setSetting", { key: "avg_window", value: "3" }));
+    expect(after.transactions.find((t) => t.id === "carry:bf:sadapay:2026-11")).toMatchObject({
+      amount: 200061,
+      reason: "Opening balance set by you",
+    });
+    expect(walletPosition(after, "sadapay").unaccounted).toBe(0);
+    // idempotent: the next command changes nothing more
+    expect(
+      rowsOf(
+        execute(after, cmd("setSetting", { key: "avg_window", value: "4" }), ctx(DEC2)).mutations,
+        "transactions",
+      ),
+    ).toEqual([]);
+  });
+  it("a gap of Rs 1 or more is real and stays visible", () => {
+    const ds = withStated(november(), "sadapay", "2026-11-20T10:00", 10150);
+    const after = run(ds, cmd("setSetting", { key: "avg_window", value: "3" }));
+    expect(after.transactions.find((t) => t.id === "carry:bf:sadapay:2026-11")?.amount).toBe(200000);
+    expect(walletPosition(after, "sadapay").unaccounted).toBe(150);
+  });
+  it("closing carries the bank's figure into the next month when the opening came from a statement", () => {
+    const nov = november();
+    const fromStatement = {
+      ...nov,
+      transactions: nov.transactions.map((t) =>
+        t.id === "carry:bf:sadapay:2026-11" ? { ...t, reason: "Opening balance from statement" } : t,
+      ),
+    };
+    const ds = withStated(fromStatement, "sadapay", "2026-11-20T10:00", 10061);
+    const closed = run(ds, cmd("closeMonth", { month: "2026-11" }));
+    expect(bf(closed, "sadapay", "2026-11")?.amount).toBe(200000);
+    expect(cf(closed, "sadapay", "2026-11")?.amount).toBe(-10000);
+    expect(bf(closed, "sadapay", "2026-12")).toMatchObject({
+      amount: 10061,
+      reason: "Rounded to match the bank",
+    });
+    expect(walletPosition(closed, "sadapay").unaccounted).toBe(0);
   });
 });
